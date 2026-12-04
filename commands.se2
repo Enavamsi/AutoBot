@@ -1,0 +1,50 @@
+
+# For ssh bot@ubuntu-pi.local 
+
+Old Commands---:---
+Pi commands: 
+ros2 launch slam_toolbox online_async_launch.py
+ ros2 run my_robot_hardware esp32_driver 
+ros2 launch my_robot_bringup ekf_launch.launch.py
+ros2 run joint_state_publisher joint_state_publisher 
+ros2 launch sllidar_ros2 sllidar_a1_launch.py serial_port:=/dev/ttyUSB0 frame_id:=lidar_link
+ros2 launch my_robot_description display.launch.py
+ros2 topic hz /map
+Pc commands: 
+ros2 run teleop_twist_keyboard teleop_twist_keyboard 
+ros2 launch my_robot_bringup rviz_launch.launch.py 
+ros2 run tf2_tools view_frames
+ros2 topic echo /odom | grep -A 8 "pose:"
+
+
+New Commands:--
+pi Commands:
+
+python3 port_hunter.py
+python3 port_hunter2.py
+ros2 launch my_robot_bringup mapping_bringup.launch.py
+ros2 run nav2_map_server map_saver_cli -f ~/office_test_map_imu
+
+Laptop:
+ros2 launch my_robot_bringup rviz_launch.launch.py
+
+
+
+Phone Imu --------
+
+source /opt/ros/jazzy/setup.bash && source ~/ros2_ws/install/setup.bash
+ros2 launch lidar_mapping lidar_imu_cartographer.launch.py imu_source:=browser
+
+source /opt/ros/jazzy/setup.bash && ros2 run nav2_map_server map_saver_cli -f ~/my_map	
+
+
+optional{source /opt/ros/jazzy/setup.bash
+ros2 service call /write_state cartographer_ros_msgs/srv/WriteState "{filename: '/home/ena-vamsi/my_map.pbstream', include_unfinished_submaps: true}"}
+
+
+RTAB MAP-------
+
+source /opt/ros/jazzy/setup.bash && ros2 launch /home/ena-vamsi/ros2_ws/oakd_rtabmap/oakd_rtabmap.launch.py database_path:=$HOME/maps_rtabmap/room1.db
+
+rtabmap-databaseViewer ~/maps_rtabmap/room1.db
+
