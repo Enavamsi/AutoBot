@@ -22,8 +22,8 @@ This README explains every package and file in the workspace, how the pieces fit
 8. [The `nav2_bringup` folder in `src/`](#8-the-nav2_bringup-folder-in-src)
 9. [Coordinate frames and the TF tree](#9-coordinate-frames-and-the-tf-tree)
 10. [Installation and build](#10-installation-and-build)
-11. [Serial port setup (`/tmp/esp32_base`, `/tmp/rplidar`)](#11-serial-port-setup)
-12. [Network setup (Pi + laptop)](#12-network-setup-pi--laptop)
+11. [Hardware & persistent USB port setup (Raspberry Pi 5)](#11-hardware--persistent-usb-port-setup-raspberry-pi-5)
+12. [Network & Control PC setup](#12-network--control-pc-setup)
 13. [Calibration](#13-calibration)
 14. [Workflow: map → save → navigate](#14-workflow-map--save--navigate)
 15. [Nav2 parameter guide](#15-nav2-parameter-guide)
@@ -85,7 +85,7 @@ Two modes, never at the same time:
 | Mode | Localisation source of `map→odom` | Launch file |
 |---|---|---|
 | **Mapping** | `slam_toolbox` | `mapping_bringup.launch.py` |
-| **Navigation** | Nav2 `amcl` on a saved map | `nav_bringup.launch.py` |
+| **Navigation** | Nav2 `amcl` on a saved map | `nav_bringup.launch.py` / `autobot_navigation.launch.py` |
 
 The data flow for driving:
 
@@ -128,6 +128,7 @@ src/
 │   ├── launch/
 │   │   ├── mapping_bringup.launch.py   # base stack + slam_toolbox (create a map)
 │   │   ├── nav_bringup.launch.py       # base stack + Nav2 with a saved map (autonomous navigation)
+│   │   ├── autobot_navigation.launch.py# unified navigation launch
 │   │   ├── ekf_launch.launch.py        # robot_localization EKF (wheel odom + IMU)
 │   │   ├── non_imu_ekf_launch.py       # EKF variant without the IMU (wheel odom only)
 │   │   ├── rviz_launch.launch.py       # RViz + its own RSP/JSP – for a machine WITHOUT the robot stack
@@ -138,6 +139,7 @@ src/
 │   │   ├── slam_params.yaml            # slam_toolbox parameters for mapping
 │   │   ├── nav2_params.yaml            # Nav2 parameters tuned for this robot
 │   │   └── nav2_params_radius.yaml     # same as above but circular robot_radius (A/B test / fallback)
+│   ├── test/                           # bringup config & navigation verification tests
 │   ├── CMakeLists.txt / package.xml    # installs launch/ and config/ into share/
 │
 ├── sllidar_ros2/                       # Slamtec's official RPLidar driver (vendor code, mostly untouched)
@@ -151,12 +153,12 @@ src/
 └── nav2_bringup/                       # (if present) your local copy of Nav2's bringup package
 ```
 
-**Recommended additions to the repo** (not in the tree above but worth committing):
+**Additional / optional repo files**:
 
 | File | Purpose |
 |---|---|
-| `scripts/port_hunter.py` | Detects which `/dev/ttyUSB*` is the ESP32 and which is the lidar and creates `/tmp/esp32_base` and `/tmp/rplidar` (see [section 11](#11-serial-port-setup)) |
-| `firmware/…` | The **current** ESP32 firmware (the one that speaks the `D,`/`I,`/`SET,`/`W,` protocol). `arduino_code.ino` in `my_robot_description` is the old micro-ROS version and is easy to confuse with it |
+| `port_hunter.py` | Legacy fallback script that probes `/dev/ttyUSB*` to identify ESP32 and lidar (superseded on Pi 5 by persistent `udev` rules in [section 11](#11-hardware--persistent-usb-port-setup-raspberry-pi-5)) |
+| `Arduino/` | ESP32 firmware sketches (`arduino_code.ino` in `my_robot_description` is the old micro-ROS version and is not used by `esp32_driver.py`) |
 | `maps/` | Saved maps (`my_map.yaml` + `my_map.pgm`/`.png`) so navigation works after a fresh clone |
 
 ---
@@ -202,7 +204,7 @@ Floats must contain a decimal point (`1.0`, not `1`).
 
 | Group | Parameters | Meaning |
 |---|---|---|
-| Connection | `port` (`/tmp/esp32_base`), `baudrate` (115200) | Must match the firmware `BAUD` |
+| Connection | `port` (`/dev/esp32`), `baudrate` (115200) | Must match the firmware `BAUD` |
 | Geometry / calibration | `wheel_radius` 0.0425, `wheel_separation` 0.28, `ticks_per_rev` 3272.0, `left_scale`, `right_scale` | Calibrate these ([section 13](#13-calibration)). `ticks_per_rev` is also pushed to the ESP32 |
 | Wheel PID (runs on ESP32) | `kp_left/right` 40, `ki_left/right` 60, `kff_left/right` 0, `pwm_min`, `pwm_freq` 20000, `speed_lpf` 0.3, `idle_w` 0.05 | `pwm_min` compensates the motor dead zone; `idle_w` switches motors fully off below that speed to stop hum |
 | Firmware timing | `fw_cmd_timeout_ms` 300, `telem_hz` 50 | Firmware watchdog and telemetry rate |
@@ -271,7 +273,8 @@ The launch files start the driver for you. If the node is started **without** a 
 |---|---|---|
 | `mapping_bringup.launch.py` | `display.launch.py` (RSP), `joint_state_publisher`, `esp32_driver` (with `robot_params.yaml`), `sllidar_a1_launch.py`, `ekf_launch.launch.py`, `slam_toolbox` (real time + `slam_params.yaml`) | Building a new map |
 | `nav_bringup.launch.py` | RSP, `joint_state_publisher`, `esp32_driver`, lidar, EKF, **Nav2 `bringup_launch.py`** with your map and `nav2_params.yaml`; `use_composition=False`, `use_sim_time=false`. **No slam_toolbox** | Autonomous navigation on a saved map |
-| `ekf_launch.launch.py` | `robot_localization` `ekf_node` (`ekf_filter_node`) with `config/ekf.yaml`, `use_sim_time=false`. No static TFs | Included by both launch files above |
+| `autobot_navigation.launch.py` | Unified navigation launch starting hardware bringup and the Nav2 stack | Autonomous navigation |
+| `ekf_launch.launch.py` | `robot_localization` `ekf_node` (`ekf_filter_node`) with `config/ekf.yaml`, `use_sim_time=false`. No static TFs | Included by the launch files above |
 | `non_imu_ekf_launch.py` | EKF with `config/ekf_non_imu.yaml` | Fallback when the IMU is unavailable |
 | `rviz_launch.launch.py` | its own robot_state_publisher, joint_state_publisher and RViz, `use_sim_time` default false | Only on a machine that is **not** running the robot stack. On the laptop next to a running robot, use plain `rviz2` instead (duplicate publishers otherwise) |
 | `my_robot_gz.launch.py` | Gazebo simulation (largely commented out) | Simulation only |
@@ -300,7 +303,7 @@ ros2 launch my_robot_bringup nav_bringup.launch.py \
 
 Slamtec's driver. Key points for this robot:
 
-- Launch: `ros2 launch sllidar_ros2 sllidar_a1_launch.py serial_port:=/tmp/rplidar frame_id:=lidar_link`
+- Launch: `ros2 launch sllidar_ros2 sllidar_a1_launch.py serial_port:=/dev/rplidar frame_id:=lidar_link`
 - Defaults: 115200 baud, `angle_compensate true`, `inverted false`. (A2M12/A3 need 256000 baud and their own launch file.)
 - Node startup order: open port → read device info → read health → start motor → start scan. Errors are reported as `SL_RESULT_*` codes – see [Lidar errors](#lidar-errors-80008002-80008000-operation-time-out).
 - `scripts/create_udev_rules.sh` installs `rplidar.rules`, which creates `/dev/rplidar` for the lidar's CP210x adapter (only helps if the ESP32 uses a different USB chip).
@@ -367,85 +370,123 @@ sudo apt install \
 sudo usermod -aG dialout $USER          # serial access – log out and back in afterwards
 ```
 
-### 10.2 Build
+### 10.2 Build (Raspberry Pi 5)
 
 ```bash
 cd ~/AutoBot/ros2_ws_urdf
 rosdep install --from-paths src --ignore-src -r -y
-colcon build --symlink-install
+
+# Build hardware and bringup packages (or omit --packages-select on first full build)
+colcon build --packages-select my_robot_hardware my_robot_bringup --symlink-install
 source install/setup.bash
 ```
 
-`--symlink-install` means edits to launch files and YAML take effect on the next launch without rebuilding. Python package files are linked too. **New** files need a rebuild the first time.
+For a first-time build of the full workspace (including `my_robot_description` and `sllidar_ros2`), run `colcon build --symlink-install`. `--symlink-install` means edits to launch files and YAML take effect on the next launch without rebuilding. Python package files are linked too. **New** files need a rebuild the first time.
 
 ### 10.3 Make the environment permanent (both machines)
 
 ```bash
 echo 'source /opt/ros/jazzy/setup.bash'                  >> ~/.bashrc
 echo 'source ~/AutoBot/ros2_ws_urdf/install/setup.bash'   >> ~/.bashrc
-echo 'export ROS_DOMAIN_ID=42'                            >> ~/.bashrc
+echo 'export ROS_DOMAIN_ID=0'                             >> ~/.bashrc
 echo 'export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp'       >> ~/.bashrc
 ```
 
 ---
 
-## 11. Serial port setup
+## 11. Hardware & persistent USB port setup (Raspberry Pi 5)
 
-The robot has two USB serial devices (ESP32 and lidar). Linux assigns `/dev/ttyUSB0/1` in whatever order they enumerate, which **can change on every boot or replug**. The launch files therefore use two stable names: `/tmp/esp32_base` and `/tmp/rplidar`.
+Because both the ESP32 and RPLidar use identical CP210x chips (`10c4:ea60`) and the Raspberry Pi 5 initializes its two USB host controllers in parallel, devices are bound by their **hardware controller address (`DEVPATH`)** rather than Vendor/Product ID or dynamic `ttyUSB*` bus numbers:
 
-### 11.1 `port_hunter.py`
+- **RPLidar** → Controller `1f00300000.usb`, Port `-1:1.0` → `/dev/rplidar`
+- **ESP32** → Controller `1f00200000.usb`, Port `-1:1.0` → `/dev/esp32`
 
-Run it **before** launching ROS, with nothing else holding the ports:
+> **Important:** Always keep the RPLidar and ESP32 plugged into their assigned physical USB ports.
 
-```bash
-pkill -f sllidar_node; pkill -f esp32_driver
-python3 scripts/port_hunter.py
-ls -l /tmp/rplidar /tmp/esp32_base
-```
-
-How it identifies devices (nothing is guessed by elimination):
-
-1. **ESP32** – listens (read-only, ~4 s) for text lines beginning `D,` or `I,`.
-2. **RPLidar** – on the remaining ports, sends the RPLidar *GET_DEVICE_INFO* command (`A5 50`) and checks for the reply descriptor `A5 5A 14 00 00 00 04`. Tries 115200 then 256000 baud.
-3. Old links are deleted first, so a failed run never leaves a stale (possibly swapped) link.
-
-Options: `--ports /dev/ttyUSB0 /dev/ttyUSB1`, `--retries 5`, `--link-dir /tmp`.
-
-### 11.2 Permanent alternative: udev by physical port
-
-If the ESP32 and lidar use different USB chips you can match on vendor/product ID. If both are the same chip with the same serial number, match the physical USB socket instead:
+### 11.1 First-time `udev` rule setup (Pi 5)
 
 ```bash
-ls -l /dev/serial/by-path/
-udevadm info -a -n /dev/ttyUSB0 | grep -E 'idVendor|idProduct|serial|KERNELS'
+# 1. Remove any conflicting stock lidar rules (if present)
+sudo rm -f /etc/udev/rules.d/rplidar.rules
+
+# 2. Create hardware-path udev rules
+sudo tee /etc/udev/rules.d/99-usb-ports.rules << 'EOF'
+SUBSYSTEM=="tty", DEVPATH=="*1f00300000.usb*/*-1:1.0/*", MODE="0666", SYMLINK+="rplidar"
+SUBSYSTEM=="tty", DEVPATH=="*1f00200000.usb*/*-1:1.0/*", MODE="0666", SYMLINK+="esp32"
+EOF
+
+# 3. Reload and apply rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# 4. Ensure user has serial port permissions (re-login if newly added)
+sudo usermod -aG dialout $USER
 ```
 
-Then create `/etc/udev/rules.d/99-robot.rules` with `SYMLINK+="rplidar"` / `SYMLINK+="esp32_base"` rules and use `/dev/rplidar` / `/dev/esp32_base` in the launch files. Each device must then always stay in the same socket.
+### 11.2 Verify USB symlinks & controller paths (Pi 5)
 
-### 11.3 Quick manual verification
+```bash
+ls -l /dev/rplidar /dev/esp32
+```
+
+Expected output: two separate `ttyUSB*` targets (e.g., `/dev/rplidar -> ttyUSB0` and `/dev/esp32 -> ttyUSB1`).
+
+If cables were moved or a symlink is missing, inspect the raw controller paths:
+
+```bash
+for dev in /dev/ttyUSB* /dev/ttyACM*; do
+  [ -e "$dev" ] && echo "$dev -> $(udevadm info -q path -n "$dev")"
+done
+```
+
+### 11.3 Quick manual serial verification
 
 ```bash
 # ESP32: text telemetry should scroll
-timeout 4 cat /tmp/esp32_base | head -c 300
+timeout 4 cat /dev/esp32 | head -c 300
 
 # Lidar: expect  a55a14000000 04...
 python3 - <<'EOF'
 import serial
-s = serial.Serial('/tmp/rplidar', 115200, timeout=1)
+s = serial.Serial('/dev/rplidar', 115200, timeout=1)
 s.write(b'\xa5\x50'); print(s.read(27).hex())
 EOF
 ```
 
+> **Legacy fallback (`port_hunter.py`):** If you are running on a machine without the Pi 5 `udev` rules above, `port_hunter.py` can still probe `/dev/ttyUSB*` and create links in `/tmp`:
+> - **ESP32** – listens (read-only, ~4 s) for text lines beginning `D,` or `I,`.
+> - **RPLidar** – sends *GET_DEVICE_INFO* (`A5 50`) and checks for `A5 5A 14 00 00 00 04`.
+>
+> ```bash
+> pkill -f sllidar_node; pkill -f esp32_driver
+> python3 port_hunter.py
+> ```
+
 ---
 
-## 12. Network setup (Pi + laptop)
+## 12. Network & Control PC setup
 
-RViz on the laptop talks to Nav2 on the Pi over DDS. For that to work reliably:
+Ensure both the **Control PC** and **Raspberry Pi 5 (`ubuntu-pi`)** are on the same Wi-Fi/LAN network and share the same `ROS_DOMAIN_ID` (default is `0`, or pick a private ID like `42` on shared networks).
 
-1. **Same LAN, same `ROS_DOMAIN_ID`** on both machines. Pick a private number (e.g. 42) so you don't collide with other ROS systems on the network.
+### Connect to the Pi 5 via SSH (from Control PC)
+
+```bash
+ssh bot@ubuntu-pi.local
+```
+
+### Check environment & discovery (on Control PC)
+
+```bash
+echo "ROS_DOMAIN_ID=$ROS_DOMAIN_ID ROS_LOCALHOST_ONLY=$ROS_LOCALHOST_ONLY"
+ros2 node list
+ros2 topic list
+```
+
+### DDS & clock recommendations
+
+1. **Same LAN, same `ROS_DOMAIN_ID`**, and ensure `ROS_LOCALHOST_ONLY` is unset or `0` on both machines.
 2. **Same RMW** on both: `export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` (Cyclone copes better with large messages over Wi-Fi than Fast DDS).
-3. **Synchronised clocks.** All nodes run on wall-clock time (no simulation), so the Pi and laptop must agree to well under 0.1 s. Install `chrony` on both and check `chronyc tracking`.
-4. **On the laptop, run only RViz** (`rviz2 -d /opt/ros/jazzy/share/nav2_bringup/rviz/nav2_default_view.rviz`). Do not also run robot_state_publisher / joint_state_publisher there.
+3. **Synchronised clocks.** All nodes run on wall-clock time (no simulation), so the Pi and PC must agree to well under 0.1 s. Install `chrony` on both and check `chronyc tracking`.
+4. **On the Control PC, run only RViz / teleop** (`rviz2` or `rviz2 -d /opt/ros/jazzy/share/nav2_bringup/rviz/nav2_default_view.rviz`). Do not also run `robot_state_publisher` / `joint_state_publisher` there.
 5. Restart every node after changing DDS settings.
 
 ---
@@ -476,42 +517,58 @@ Do this once, and again after changing wheels, tyres or motors. Put the values i
 
 ## 14. Workflow: map → save → navigate
 
-### 14.1 Create a map
+Always source the workspace in each Pi terminal if not already in `~/.bashrc`:
+
+```bash
+source ~/AutoBot/ros2_ws_urdf/install/setup.bash
+```
+
+### 14.1 Option A: SLAM mapping mode
+
+Launches the ESP32 driver, RPLidar, EKF, `robot_state_publisher`, and `slam_toolbox`:
 
 ```bash
 # Pi
-python3 scripts/port_hunter.py
 ros2 launch my_robot_bringup mapping_bringup.launch.py
-# Laptop
-rviz2            # Fixed Frame: map, add Map (/map) and LaserScan (/scan)
+
+# Control PC (RViz2 — set Fixed Frame to `map` or `odom`, add Map `/map` and LaserScan `/scan`)
+rviz2
+
+# Control PC (Manual keyboard teleop)
+ros2 run teleop_twist_keyboard teleop_twist_keyboard
 ```
 
-Drive the robot slowly with gentle curves (keep angular speed low – spinning fast in place is the hardest case for scan matching). Close loops by returning to the starting area. Drive with teleop, e.g. `ros2 run teleop_twist_keyboard teleop_twist_keyboard`.
+Drive the robot slowly with gentle curves (keep angular speed low – spinning fast in place is the hardest case for scan matching). Close loops by returning to the starting area.
 
-### 14.2 Save the map (slam_toolbox must still be running)
+### 14.2 Save the map (`slam_toolbox` must still be running)
 
 ```bash
-mkdir -p ~/maps
-ros2 run nav2_map_server map_saver_cli -f ~/maps/my_map --ros-args -p use_sim_time:=false
+mkdir -p ~/AutoBot/maps
+ros2 run nav2_map_server map_saver_cli -f ~/AutoBot/maps/my_map --ros-args -p use_sim_time:=false
 # optional: also save the pose graph to continue mapping later
-ros2 service call /slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph "{filename: '/home/bot/maps/my_map_serial'}"
+ros2 service call /slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph "{filename: '/home/bot/AutoBot/maps/my_map_serial'}"
 ```
 
 This creates `my_map.yaml` (metadata; its `image:` line must point at the image) and `my_map.pgm`. If you hit image-loading problems, save PNG instead: add `--fmt png`.
 
 Stop the mapping launch (Ctrl+C) before navigating.
 
-### 14.3 Navigate
+### 14.3 Option B: Autonomous navigation mode
+
+Launches hardware bringup and the Nav2 stack:
 
 ```bash
-# Pi
-python3 scripts/port_hunter.py
-ros2 launch my_robot_bringup nav_bringup.launch.py map:=/home/bot/maps/my_map.yaml
-# Laptop
+# Pi — Full navigation bringup
+ros2 launch my_robot_bringup nav_bringup.launch.py map:=/home/bot/AutoBot/maps/my_map.yaml
+
+# Or unified navigation launch
+ros2 launch my_robot_bringup autobot_navigation.launch.py
+
+# Control PC
 rviz2 -d /opt/ros/jazzy/share/nav2_bringup/rviz/nav2_default_view.rviz
 ```
 
-In RViz: Fixed Frame `map` → **2D Pose Estimate** (unless `set_initial_pose` is enabled in `nav2_params.yaml`) → wait until the particles collapse and the scan sits on the map walls → **Nav2 Goal**.
+In RViz: set **Fixed Frame** to `map` (or `odom` when testing without AMCL/SLAM) → use **2D Pose Estimate** to initialize AMCL (unless `set_initial_pose` is enabled in `nav2_params.yaml`) → wait until the particles collapse and the scan sits on the map walls → send a **Nav2 Goal**.
 
 Do **not** press the *Startup* button on the Nav2 panel: `autostart` already does it, and pressing it again on a running Nav2 only produces lifecycle errors. Wait about 30 s until the panel shows *Navigation: active*.
 
@@ -553,11 +610,37 @@ Find your symptom, read the likely cause, run the check. Unless noted, commands 
 ### Quick health check (run this first)
 
 ```bash
+ros2 node list | grep -E "esp32|ekf|robot_state|sllidar|amcl"  # verify active hardware & localization nodes
 ros2 node list | sort | uniq -d                      # any output = duplicate nodes, kill old launches
 ros2 topic hz /odom /imu/data /scan                  # all three should publish
+ros2 run tf2_ros tf2_echo odom base_link             # steady values
 ros2 run tf2_ros tf2_echo odom base_footprint        # steady values
+ros2 run tf2_ros tf2_echo map base_link              # only after SLAM/AMCL is running
 ros2 run tf2_ros tf2_echo map base_footprint         # only after SLAM/AMCL is running
 for n in $(ros2 node list); do printf "%s  " $n; ros2 param get $n use_sim_time 2>&1 | tail -1; done   # all False
+```
+
+### Isolate individual nodes (Pi 5)
+
+If the full bringup fails, run the hardware and EKF nodes separately to inspect raw logs:
+
+```bash
+# Terminal 1: ESP32 driver only
+source ~/AutoBot/ros2_ws_urdf/install/setup.bash
+ros2 run my_robot_hardware esp32_driver --ros-args -p port:=/dev/esp32
+
+# Terminal 2: EKF node only
+source ~/AutoBot/ros2_ws_urdf/install/setup.bash
+ros2 launch my_robot_bringup ekf_launch.launch.py
+```
+
+### Check USB controller paths (if cables were moved)
+
+```bash
+ls -l /dev/rplidar /dev/esp32
+for dev in /dev/ttyUSB* /dev/ttyACM*; do
+  [ -e "$dev" ] && echo "$dev -> $(udevadm info -q path -n "$dev")"
+done
 ```
 
 ---
@@ -609,14 +692,14 @@ On the laptop run plain `rviz2`, not `rviz_launch.launch.py`.
 
 ### `esp32_driver`: "Failed to connect to ESP32"
 
-- `ls -l /tmp/esp32_base` – broken link? Run `port_hunter.py`.
+- `ls -l /dev/esp32` – broken or missing symlink? Check `udev` rules (`/etc/udev/rules.d/99-usb-ports.rules`) and verify the ESP32 is in controller `1f00200000.usb` port `-1:1.0` (or run `port_hunter.py` if using `/tmp` links).
 - Permission denied: `groups` must include `dialout` (log out/in after `usermod`).
-- Port busy: `sudo fuser -v $(readlink -f /tmp/esp32_base)`; kill the other program.
+- Port busy: `sudo fuser -v $(readlink -f /dev/esp32)`; kill the other program.
 - Wrong `baudrate` (must equal firmware `BAUD`, 115200).
 
 ### `esp32_driver` connects but nothing moves / no odometry
 
-- `ros2 topic hz /odom` → nothing: no telemetry. Check that `/tmp/esp32_base` really is the ESP32 (`timeout 4 cat /tmp/esp32_base | head -c 300` must show `D,…` lines). If it shows garbage or nothing, the links are swapped (lidar and ESP32 exchanged).
+- `ros2 topic hz /odom` → nothing: no telemetry. Check that `/dev/esp32` really is the ESP32 (`timeout 4 cat /dev/esp32 | head -c 300` must show `D,…` lines). If it shows garbage or nothing, the links are swapped (lidar and ESP32 exchanged).
 - Warnings "Malformed telemetry (N fields)": firmware and driver disagree on the protocol (expected 17 fields). You probably flashed the wrong firmware (e.g. the legacy `arduino_code.ino`).
 - Warnings "Rejected telemetry dt=…" repeating: the ESP32 keeps resetting (power/brown-out, loose USB). One at start-up is normal.
 - "Rejected implausible tick delta": encoder noise or a wiring fault.
@@ -724,13 +807,13 @@ The node sequence is: open port → device info → health → motor on → star
 
 | Error | Meaning | Likely cause |
 |---|---|---|
-| `Error, operation time out` / `SL_RESULT_OPERATION_TIMEOUT` (`80008002`) at device info | Lidar never answered | `/tmp/rplidar` points at the wrong device (often the ESP32) or a dead link; port held by a stale `sllidar_node`; wrong baud rate (A2M12/A3 need 256000); lidar not powered |
+| `Error, operation time out` / `SL_RESULT_OPERATION_TIMEOUT` (`80008002`) at device info | Lidar never answered | `/dev/rplidar` points at the wrong device (often the ESP32) or a dead link; port held by a stale `sllidar_node`; wrong baud rate (A2M12/A3 need 256000); lidar not powered |
 | `Can not start scan: 80008002` | Timeout while starting the scan | same as above, or power drop when the motor spins up |
 | `Can not start scan: 80008000` = `SL_RESULT_INVALID_DATA` | Lidar answered, but the reply was corrupt. The lidar *was* reachable (device info and health had already succeeded) | Power spike when the motor starts (weak USB port/cable), noisy link, lidar still streaming from a crashed run |
 
 Checks and fixes:
 
-1. Run `python3 scripts/port_hunter.py` (fixes swapped/stale links).
+1. Verify `/dev/rplidar` and `/dev/esp32` symlinks (`ls -l /dev/rplidar /dev/esp32`) or check USB controller paths (`udevadm info -q path -n /dev/ttyUSB*`).
 2. Kill leftovers: `pkill -f sllidar_node`, and check `pgrep -a sllidar`.
 3. Test the raw device: `ros2 launch sllidar_ros2 sllidar_a1_launch.py serial_port:=/dev/ttyUSB0` (use the device `dmesg` shows).
 4. Power: does the motor spin? Use a short good cable, the lidar's own adapter board, a powered USB hub or separate 5 V. `dmesg | grep -i -E "under-volt|voltage|over-current|usb.*(reset|disconnect|error)"`.
@@ -739,7 +822,7 @@ Checks and fixes:
    ```bash
    python3 - <<'EOF'
    import serial, time
-   s = serial.Serial('/tmp/rplidar', 115200, timeout=1)
+   s = serial.Serial('/dev/rplidar', 115200, timeout=1)
    s.write(b'\xa5\x25'); time.sleep(0.2); s.reset_input_buffer()
    s.write(b'\xa5\x20')
    print(s.read(7).hex())      # healthy: a55a05000040 81
@@ -787,17 +870,20 @@ top -b -n1 | head -15               # CPU load on the Pi
 ## 17. Command cheat sheet
 
 ```bash
-# --- once per boot / replug ---
-python3 scripts/port_hunter.py
+# --- verify USB symlinks (Pi 5) ---
+ls -l /dev/rplidar /dev/esp32
 
 # --- mapping ---
+source ~/AutoBot/ros2_ws_urdf/install/setup.bash
 ros2 launch my_robot_bringup mapping_bringup.launch.py
-ros2 run teleop_twist_keyboard teleop_twist_keyboard            # drive
-ros2 run nav2_map_server map_saver_cli -f ~/maps/my_map --ros-args -p use_sim_time:=false
+ros2 run teleop_twist_keyboard teleop_twist_keyboard            # Control PC: drive
+ros2 run nav2_map_server map_saver_cli -f ~/AutoBot/maps/my_map --ros-args -p use_sim_time:=false
 
 # --- navigation ---
-ros2 launch my_robot_bringup nav_bringup.launch.py map:=$HOME/maps/my_map.yaml
-rviz2 -d /opt/ros/jazzy/share/nav2_bringup/rviz/nav2_default_view.rviz     # laptop
+ros2 launch my_robot_bringup nav_bringup.launch.py map:=$HOME/AutoBot/maps/my_map.yaml
+# or unified launch:
+ros2 launch my_robot_bringup autobot_navigation.launch.py
+rviz2 -d /opt/ros/jazzy/share/nav2_bringup/rviz/nav2_default_view.rviz     # Control PC
 
 # --- tuning (live) ---
 ros2 param set /esp32_driver left_scale 1.02
