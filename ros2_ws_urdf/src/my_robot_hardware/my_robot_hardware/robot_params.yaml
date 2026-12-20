@@ -4,7 +4,7 @@
 #   ros2 param dump /esp32_driver > robot_params.yaml
 esp32_driver:
   ros__parameters:
-    port: /tmp/esp32_base            # e.g. /dev/ttyUSB0
+    port: /dev/esp32            # e.g. /dev/ttyUSB0
     baudrate: 115200                 # must equal BAUD in the firmware
 
     # --- geometry / calibration (from the calibration GUI) ---

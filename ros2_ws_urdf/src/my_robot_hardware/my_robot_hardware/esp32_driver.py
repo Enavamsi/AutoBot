@@ -23,7 +23,7 @@ from sensor_msgs.msg import Imu
 
 # name -> default. NOTE: use 1.0 (float) not 1 in YAML for float params.
 DEFAULTS = {
-    'port': '/tmp/esp32_base', 'baudrate': 115200,
+    'port': '/dev/esp32', 'baudrate': 115200,
     # --- geometry / calibration (only ticks_per_rev is also sent to the ESP32) ---
     'wheel_radius': 0.0425, 'wheel_separation': 0.28,
     'ticks_per_rev': 3272.0,          # 4x decoding: your old 1x value 876 x 4
@@ -72,13 +72,9 @@ class ESP32Driver(Node):
         self.P = {k: self.get_parameter(k).value for k in DEFAULTS}
         self.add_on_set_parameters_callback(self._on_params)
 
-        try:
-            self.ser = serial.Serial(self.P['port'], self.P['baudrate'], timeout=0)
-            self.get_logger().info(f"Connected to ESP32 on {self.P['port']}")
-        except Exception as e:
-            self.get_logger().error(f"Failed to connect to ESP32: {e}")
-            raise SystemExit
-
+        self.ser = None
+        self.last_reconnect_attempt = -1e9
+        self.last_telem_rx = time.monotonic()
         self.rx = bytearray()
         self.fw_configured = False
         self.last_cfg_sent = -1e9
@@ -89,6 +85,8 @@ class ESP32Driver(Node):
         self.target_v = self.target_w = self.cur_v = self.cur_w = 0.0
         self.last_cmd_stamp = time.monotonic()
         self.last_ramp = time.monotonic()
+
+        self._connect_serial()
 
         self.create_subscription(Twist, '/cmd_vel', self.cmd_vel_callback, 10)
         self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
@@ -103,11 +101,45 @@ class ESP32Driver(Node):
             self.get_logger().warn(msg)
             self._last_warn = time.monotonic()
 
+    def _connect_serial(self):
+        now = time.monotonic()
+        if now - self.last_reconnect_attempt < 2.0:
+            return False
+        self.last_reconnect_attempt = now
+        try:
+            self.ser = serial.Serial(self.P['port'], self.P['baudrate'], timeout=0)
+            self.rx.clear()
+            self.fw_configured = False
+            # Wait ~0.4s before first config push so an ESP32 resetting on DTR finishes booting.
+            self.last_cfg_sent = time.monotonic() - 0.6
+            self.last_telem_rx = time.monotonic()
+            self.last_us = self.last_l = self.last_r = None
+            self.get_logger().info(f"Connected to ESP32 on {self.P['port']}")
+            return True
+        except Exception as e:
+            self.ser = None
+            self._warn(f"Failed to connect to ESP32 on {self.P['port']}: {e}")
+            return False
+
+    def _handle_serial_error(self, op, err):
+        self._warn(f'Serial {op} failed: {err} (will retry connecting)')
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+        self.rx.clear()
+        self.fw_configured = False
+        self.last_us = self.last_l = self.last_r = None
+
     def _write(self, s):
+        if self.ser is None:
+            return
         try:
             self.ser.write(s.encode())
         except Exception as e:
-            self._warn(f'Serial write failed: {e}')
+            self._handle_serial_error('write', e)
 
     def send_config(self):
         """Push every firmware-side setting. Count-checked so a lost line is detected and retried."""
@@ -145,6 +177,16 @@ class ESP32Driver(Node):
         dt = min(max(now - self.last_ramp, 1e-3), 0.1)
         self.last_ramp = now
 
+        if self.ser is None:
+            self._connect_serial()
+            return
+
+        # Recover automatically if the serial link opens but stops delivering valid telemetry
+        # (e.g., ESP32 wedged or streaming truncated lines without newlines).
+        if now - self.last_telem_rx > 3.0:
+            self._handle_serial_error('telemetry watchdog', f'no valid data from {P["port"]} for 3.0s')
+            return
+
         if not self.fw_configured and now - self.last_cfg_sent > 1.0:
             self.send_config()
 
@@ -166,12 +208,14 @@ class ESP32Driver(Node):
 
     # ------------------------------------------------------------ serial in
     def read_serial(self):
+        if self.ser is None:
+            return
         try:
             n = self.ser.in_waiting
             if n:
                 self.rx += self.ser.read(n)
         except Exception as e:
-            return self._warn(f'Serial read failed: {e}')
+            return self._handle_serial_error('read', e)
         while True:
             i = self.rx.find(b'\n')
             if i < 0:
@@ -183,6 +227,7 @@ class ESP32Driver(Node):
             elif line.startswith('I,'):
                 self.get_logger().info(f'[esp32] {line[2:]}')
         if len(self.rx) > 4096:
+            self._warn('Serial RX buffer overflow without newline — clearing corrupted data')
             self.rx.clear()
 
     def process_telemetry(self, line):
@@ -198,6 +243,7 @@ class ESP32Driver(Node):
         except ValueError:
             return self._warn('Non-numeric telemetry field')
 
+        self.last_telem_rx = time.monotonic()
         self.fw_configured = bool(flags & 1)
         stamp = self.get_clock().now().to_msg()
         if flags & 2:
@@ -275,8 +321,9 @@ def main(args=None):
         pass
     finally:
         try:
-            node._write('W,0.0,0.0\n')
-            node.ser.close()
+            if node.ser is not None:
+                node._write('W,0.0,0.0\n')
+                node.ser.close()
         except Exception:
             pass
         node.destroy_node()

@@ -39,6 +39,8 @@
 #include "math.h"
 
 #include <signal.h>
+#include <chrono>
+#include <thread>
 
 #ifndef _countof
 #define _countof(_Array) (int)(sizeof(_Array) / sizeof(_Array[0]))
@@ -290,13 +292,26 @@ public:
             return -1;
         }
         
-        // get sllidar device info
-        if (!getSLLIDARDeviceInfo(drv)) {
-            return -1;
+        // get sllidar device info + check health (retry on transient serial timeouts)
+        const int max_init_attempts = 5;
+        bool init_ok = false;
+        for (int attempt = 1; attempt <= max_init_attempts && rclcpp::ok() && !need_exit; ++attempt) {
+            if (getSLLIDARDeviceInfo(drv) && checkSLLIDARHealth(drv)) {
+                init_ok = true;
+                break;
+            }
+            if (attempt < max_init_attempts) {
+                RCLCPP_WARN(this->get_logger(), "SLLidar init attempt %d/%d failed, retrying...", attempt, max_init_attempts);
+                drv->stop();
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                if (attempt >= 2) {
+                    drv->reset();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+                }
+            }
         }
-
-        // check health...
-        if (!checkSLLIDARHealth(drv)) {
+        if (!init_ok) {
+            drv->stop();
             return -1;
         }
 
@@ -306,33 +321,51 @@ public:
                                 std::bind(&SLlidarNode::start_motor,this,std::placeholders::_1,std::placeholders::_2));
 
         drv->setMotorSpeed();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
         LidarScanMode current_scan_mode;
-        if (scan_mode.empty()) {
-            op_result = drv->startScan(false /* not force scan */, true /* use typical scan mode */, 0, &current_scan_mode);
-        } else {
-            std::vector<LidarScanMode> allSupportedScanModes;
-            op_result = drv->getAllSupportedScanModes(allSupportedScanModes);
+        op_result = SL_RESULT_OPERATION_FAIL;
+        const int max_scan_attempts = 5;
+        for (int attempt = 1; attempt <= max_scan_attempts && rclcpp::ok() && !need_exit; ++attempt) {
+            if (scan_mode.empty()) {
+                op_result = drv->startScan(false /* not force scan */, true /* use typical scan mode */, 0, &current_scan_mode);
+            } else {
+                std::vector<LidarScanMode> allSupportedScanModes;
+                op_result = drv->getAllSupportedScanModes(allSupportedScanModes);
 
-            if (SL_IS_OK(op_result)) {
-                sl_u16 selectedScanMode = sl_u16(-1);
-                for (std::vector<LidarScanMode>::iterator iter = allSupportedScanModes.begin(); iter != allSupportedScanModes.end(); iter++) {
-                    if (iter->scan_mode == scan_mode) {
-                        selectedScanMode = iter->id;
-                        break;
-                    }
-                }
-
-                if (selectedScanMode == sl_u16(-1)) {
-                    RCLCPP_ERROR(this->get_logger(),"scan mode `%s' is not supported by lidar, supported modes:", scan_mode.c_str());
+                if (SL_IS_OK(op_result)) {
+                    sl_u16 selectedScanMode = sl_u16(-1);
                     for (std::vector<LidarScanMode>::iterator iter = allSupportedScanModes.begin(); iter != allSupportedScanModes.end(); iter++) {
-                        RCLCPP_ERROR(this->get_logger(),"\t%s: max_distance: %.1f m, Point number: %.1fK",  iter->scan_mode,
-                                iter->max_distance, (1000/iter->us_per_sample));
+                        if (iter->scan_mode == scan_mode) {
+                            selectedScanMode = iter->id;
+                            break;
+                        }
                     }
-                    op_result = SL_RESULT_OPERATION_FAIL;
-                } else {
-                    op_result = drv->startScanExpress(false /* not force scan */, selectedScanMode, 0, &current_scan_mode);
+
+                    if (selectedScanMode == sl_u16(-1)) {
+                        RCLCPP_ERROR(this->get_logger(),"scan mode `%s' is not supported by lidar, supported modes:", scan_mode.c_str());
+                        for (std::vector<LidarScanMode>::iterator iter = allSupportedScanModes.begin(); iter != allSupportedScanModes.end(); iter++) {
+                            RCLCPP_ERROR(this->get_logger(),"\t%s: max_distance: %.1f m, Point number: %.1fK",  iter->scan_mode,
+                                    iter->max_distance, (1000/iter->us_per_sample));
+                        }
+                        op_result = SL_RESULT_OPERATION_FAIL;
+                        break;
+                    } else {
+                        op_result = drv->startScanExpress(false /* not force scan */, selectedScanMode, 0, &current_scan_mode);
+                    }
                 }
+            }
+            if (SL_IS_OK(op_result)) {
+                break;
+            }
+            RCLCPP_WARN(this->get_logger(), "Can not start scan (attempt %d/%d): %08x! Retrying...", attempt, max_scan_attempts, op_result);
+            drv->stop();
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            if (attempt >= 3) {
+                drv->reset();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+                drv->setMotorSpeed();
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
         }
 
@@ -350,11 +383,16 @@ public:
         else
         {
             RCLCPP_ERROR(this->get_logger(),"Can not start scan: %08x!", op_result);
+            drv->setMotorSpeed(0);
+            drv->stop();
+            return -1;
         }
 
         rclcpp::Time start_scan_time;
         rclcpp::Time end_scan_time;
         double scan_duration;
+        int consecutive_failures = 0;
+        const int max_consecutive_failures = 10;
         while (rclcpp::ok() && !need_exit) {
             sl_lidar_response_measurement_node_hq_t nodes[8192];
             size_t   count = _countof(nodes);
@@ -365,6 +403,7 @@ public:
             scan_duration = (end_scan_time - start_scan_time).seconds();
 
             if (op_result == SL_RESULT_OK) {
+                consecutive_failures = 0;
                 op_result = drv->ascendScanData(nodes, count);
                 float angle_min = DEG2RAD(0.0f);
                 float angle_max = DEG2RAD(360.0f);
@@ -427,6 +466,14 @@ public:
                                 angle_min, angle_max, max_distance,
                                 frame_id);
                 }
+            } else {
+                consecutive_failures++;
+                if (consecutive_failures >= max_consecutive_failures) {
+                    RCLCPP_ERROR(this->get_logger(), "Too many consecutive scan failures (%d, last=%08x); exiting for respawn.", consecutive_failures, op_result);
+                    drv->setMotorSpeed(0);
+                    drv->stop();
+                    return -1;
+                }
             }
 
             rclcpp::spin_some(shared_from_this());
@@ -476,6 +523,7 @@ int main(int argc, char * argv[])
   rclcpp::init(argc, argv);  
   auto sllidar_node = std::make_shared<SLlidarNode>();
   signal(SIGINT,ExitHandler);
+  signal(SIGTERM,ExitHandler);
   int ret = sllidar_node->work_loop();
   rclcpp::shutdown();
   return ret;
